@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# ai-switch — run exactly one of ComfyUI / oMLX at a time on Apple Silicon.
+#
+# ComfyUI and oMLX both want tens of GB of unified memory. On a 64–96 GB Mac
+# they cannot coexist: whichever starts second hits a memory-guard error such as
+#   Model '...' (60.68GB) does not fit under the dynamic memory ceiling (14.34GB)
+#
+# This script keeps the invariant "only one heavy backend is running":
+# starting one stops the other first, gracefully (interrupt job -> unload
+# models -> terminate process), so you never have to hunt for the memory hog.
+#
+# Usage:
+#   ai-switch comfy     # stop oMLX, start ComfyUI
+#   ai-switch omlx      # stop ComfyUI, start the oMLX server
+#   ai-switch status    # show what is running and how much RAM is in use
+#   ai-switch stop      # stop both
+#
+# Flags:
+#   -y, --yes           do not ask for confirmation when a running job will be killed
+#
+# Config (environment variables, all optional):
+#   COMFY_DIR    ComfyUI checkout            default: ~/ComfyUI
+#   COMFY_PY     python that runs ComfyUI    default: auto-detect
+#   COMFY_PORT   ComfyUI port                default: 8188
+#   OMLX_CLI     path to omlx-cli            default: common install paths
+#   OMLX_PORT    oMLX server port            default: 8000
+#   LOG_DIR      log directory               default: ~/Library/Logs/ai-switch
+
+set -uo pipefail
+
+COMFY_DIR="${COMFY_DIR:-$HOME/ComfyUI}"
+COMFY_PORT="${COMFY_PORT:-8188}"
+OMLX_PORT="${OMLX_PORT:-8000}"
+LOG_DIR="${LOG_DIR:-$HOME/Library/Logs/ai-switch}"
+ASSUME_YES=0
+
+usage() { sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# ---------------------------------------------------------------- helpers
+
+port_pid() {
+  lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | head -1
+}
+
+wait_up() {
+  local i
+  for i in $(seq 1 60); do [ -n "$(port_pid "$1")" ] && return 0; sleep 1; done
+  return 1
+}
+
+wait_down() {
+  local i
+  for i in $(seq 1 20); do [ -z "$(port_pid "$1")" ] && return 0; sleep 1; done
+  return 1
+}
+
+mem_report() {
+  /usr/bin/python3 - <<'PY' 2>/dev/null || echo "RAM: n/a"
+import re, subprocess
+o = subprocess.run(['vm_stat'], capture_output=True, text=True).stdout
+def g(k):
+    m = re.search(k + r':\s+(\d+)', o)
+    return int(m.group(1)) if m else 0
+p = 16384  # Apple Silicon page size
+print("RAM: free %.1fGB | compressed %.1fGB | wired %.1fGB" % (
+    g('Pages free') * p / 2**30,
+    g('Pages occupied by compressor') * p / 2**30,
+    g('Pages wired down') * p / 2**30))
+PY
+}
+
+confirm() {
+  [ "$ASSUME_YES" -eq 1 ] && return 0
+  printf '%s [y/N] ' "$1"
+  read -r ans </dev/tty || return 1
+  case "$ans" in y|Y|yes|YES) return 0;; *) return 1;; esac
+}
+
+find_comfy_py() {
+  if [ -n "${COMFY_PY:-}" ]; then echo "$COMFY_PY"; return; fi
+  for c in "$HOME/miniforge3/envs/comfyui/bin/python" \
+           "$HOME/miniconda3/envs/comfyui/bin/python" \
+           "$HOME/anaconda3/envs/comfyui/bin/python" \
+           "$HOME/miniforge3/bin/python" \
+           "$(command -v python3 2>/dev/null)"; do
+    [ -x "$c" ] && { echo "$c"; return; }
+  done
+}
+
+find_omlx_cli() {
+  if [ -n "${OMLX_CLI:-}" ]; then echo "$OMLX_CLI"; return; fi
+  for c in "/Applications/oMLX.app/Contents/MacOS/omlx-cli" \
+           "$HOME/Applications/oMLX.app/Contents/MacOS/omlx-cli" \
+           "$(command -v omlx-cli 2>/dev/null)" \
+           "$(command -v omlx 2>/dev/null)"; do
+    [ -n "$c" ] && [ -x "$c" ] && { echo "$c"; return; }
+  done
+}
+
+# ---------------------------------------------------------------- comfy
+
+comfy_stop() {
+  local pid; pid=$(port_pid "$COMFY_PORT")
+  if [ -z "$pid" ]; then echo "· ComfyUI: not running"; return 0; fi
+  echo "· ComfyUI: interrupting job, unloading models, stopping pid $pid"
+  curl -s -m 5 -X POST "http://127.0.0.1:$COMFY_PORT/interrupt" >/dev/null 2>&1
+  curl -s -m 8 -X POST "http://127.0.0.1:$COMFY_PORT/free" \
+    -H 'Content-Type: application/json' \
+    -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1
+  kill -TERM "$pid" 2>/dev/null
+  if ! wait_down "$COMFY_PORT"; then
+    kill -9 "$pid" 2>/dev/null
+    wait_down "$COMFY_PORT" || true
+  fi
+  echo "· ComfyUI: stopped"
+}
+
+comfy_start() {
+  if [ -n "$(port_pid "$COMFY_PORT")" ]; then echo "· ComfyUI: already running"; return 0; fi
+  local py; py=$(find_comfy_py)
+  if [ -z "$py" ]; then
+    echo "! ComfyUI: no python found, set COMFY_PY=/path/to/python" >&2; return 1
+  fi
+  if [ ! -f "$COMFY_DIR/main.py" ]; then
+    echo "! ComfyUI: $COMFY_DIR/main.py not found, set COMFY_DIR=/path/to/ComfyUI" >&2; return 1
+  fi
+  mkdir -p "$LOG_DIR"
+  ( cd "$COMFY_DIR" && nohup "$py" main.py --listen 127.0.0.1 --port "$COMFY_PORT" \
+      > "$LOG_DIR/comfyui.log" 2>&1 & )
+  if wait_up "$COMFY_PORT"; then
+    echo "· ComfyUI: running at http://127.0.0.1:$COMFY_PORT (log: $LOG_DIR/comfyui.log)"
+  else
+    echo "! ComfyUI: start timed out, see $LOG_DIR/comfyui.log" >&2; return 1
+  fi
+}
+
+# ---------------------------------------------------------------- oMLX
+
+omlx_stop() {
+  if [ -z "$(port_pid "$OMLX_PORT")" ]; then echo "· oMLX: not running"; return 0; fi
+  echo "· oMLX: stopping server"
+  local cli; cli=$(find_omlx_cli)
+  [ -n "$cli" ] && "$cli" stop >/dev/null 2>&1
+  local pid; pid=$(port_pid "$OMLX_PORT")
+  if [ -n "$pid" ]; then
+    kill -TERM "$pid" 2>/dev/null
+    wait_down "$OMLX_PORT" || true
+    # the oMLX desktop app may respawn its server; quit the app as well
+    if [ -n "$(port_pid "$OMLX_PORT")" ]; then
+      osascript -e 'tell application "oMLX" to quit' >/dev/null 2>&1
+      sleep 2
+      pid=$(port_pid "$OMLX_PORT")
+      [ -n "$pid" ] && { kill -TERM "$pid" 2>/dev/null; wait_down "$OMLX_PORT" || true; }
+    fi
+  fi
+  echo "· oMLX: stopped"
+}
+
+omlx_start() {
+  if [ -n "$(port_pid "$OMLX_PORT")" ]; then echo "· oMLX: already running"; return 0; fi
+  local cli; cli=$(find_omlx_cli)
+  if [ -n "$cli" ]; then
+    "$cli" start >/dev/null 2>&1 || true
+  else
+    echo "! oMLX: omlx-cli not found, set OMLX_CLI=/path/to/omlx-cli" >&2; return 1
+  fi
+  if wait_up "$OMLX_PORT"; then
+    echo "· oMLX: running at http://127.0.0.1:$OMLX_PORT"
+  else
+    echo "! oMLX: start timed out, try 'omlx-cli diagnose'" >&2; return 1
+  fi
+}
+
+# ---------------------------------------------------------------- main
+
+CMD="${1:-status}"
+case "${2:-}" in -y|--yes) ASSUME_YES=1;; esac
+case "$CMD" in -y|--yes) CMD="${2:-status}"; ASSUME_YES=1;; esac
+
+case "$CMD" in
+  comfy)
+    echo "== switch to ComfyUI =="
+    if [ -n "$(port_pid "$OMLX_PORT")" ] || [ -n "$(port_pid "$COMFY_PORT")" ]; then
+      confirm "This stops oMLX and any ComfyUI job in progress. Continue?" || { echo "aborted"; exit 1; }
+    fi
+    omlx_stop; comfy_stop; comfy_start
+    echo "== $(mem_report) =="
+    ;;
+  omlx)
+    echo "== switch to oMLX =="
+    if [ -n "$(port_pid "$COMFY_PORT")" ]; then
+      confirm "This interrupts the ComfyUI job in progress. Continue?" || { echo "aborted"; exit 1; }
+    fi
+    comfy_stop; omlx_stop; omlx_start
+    echo "== $(mem_report) =="
+    ;;
+  stop)
+    comfy_stop; omlx_stop
+    echo "== $(mem_report) =="
+    ;;
+  status)
+    cp=$(port_pid "$COMFY_PORT"); op=$(port_pid "$OMLX_PORT")
+    if [ -n "$cp" ]; then printf 'ComfyUI : running (pid %s)\n' "$cp"; else echo "ComfyUI : not running"; fi
+    if [ -n "$op" ]; then printf 'oMLX    : running (pid %s)\n' "$op"; else echo "oMLX    : not running"; fi
+    if [ -n "$cp" ] && [ -n "$op" ]; then
+      echo "WARNING: both are running; run 'ai-switch comfy' or 'ai-switch omlx'"
+    elif [ -z "$cp" ] && [ -z "$op" ]; then
+      echo "Neither is running. Start one with 'ai-switch comfy' / 'ai-switch omlx'."
+    fi
+    mem_report
+    ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 1 ;;
+esac
